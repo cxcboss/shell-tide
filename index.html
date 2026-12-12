@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#103638">
+<meta name="description" content="掌舵寄居蟹，借潮集珠回巢。">
+<title>借壳过潮</title>
+<link rel="stylesheet" href="style.css">
+<script defer src="core.js"></script><script defer src="audio.js"></script><script defer src="paint.js"></script><script defer src="game.js"></script>
+</head><body>
+<main class="stage" aria-label="借壳过潮">
+ <canvas id="pool" tabindex="0" aria-label="潮间池，拖动掌舵，松手停住，收集两颗珍珠回巢。也可用方向键。"></canvas>
+ <div id="field" aria-hidden="true"></div>
+ <header class="hud">
+  <div class="identity"><h1>借壳过潮</h1><div id="level">01 双帆湾</div></div>
+  <div class="clock" id="clock"><b id="remain">36 秒</b><div class="track"><i id="time-fill"></i></div></div>
+  <div class="tools"><button type="button" class="button icon" id="sound" aria-label="关闭声音"></button><button type="button" class="button icon" id="book" aria-label="潮池图鉴"></button></div>
+ </header>
+ <footer class="bar">
+  <div class="catch"><div id="pearls" aria-label="0 枚潮珠"><i></i><i></i><i></i></div><span id="task">集 2 珠回巢</span></div>
+  <div class="tip"><strong id="action">拖动掌舵</strong><span id="cue">松手定锚</span></div>
+  <div class="gear"><div class="label"><canvas id="shell" width="50" height="50" aria-hidden="true"></canvas><b id="shell-name">沙壳</b></div><div class="track"><i id="energy"></i></div></div>
+ </footer>
+ <div class="phase"><i class="flowmark" aria-hidden="true"></i><span id="tide">4.1 秒换流</span></div>
+ <dialog id="modal" aria-labelledby="result-title">
+   <div class="ticket">
+    <canvas id="badge" width="360" height="148" aria-hidden="true"></canvas>
+    <div id="kicker"></div><h2 id="result-title"></h2><p id="result-text"></p>
+    <div id="venues"></div>
+    <div class="actions"><button type="button" class="button secondary" id="secondary">再来</button><button type="button" class="button primary" id="primary">继续</button></div>
+   </div>
+ </dialog>
+ <span class="sr" id="live" aria-live="polite"></span>
+</main>
+</body></html>
