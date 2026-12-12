@@ -1,5 +1,137 @@
 'use strict';
 (() => {
+const legacy='shell-tide-v4',record=legacy+':record:v1:',mute=legacy+':pref:mute',last=legacy+':pref:slot';
+const slots=()=>Array(6).fill(null),valid=(t)=>Number.isFinite(t)&&t>0&&t<=40;
+const slotOK=i=>Number.isInteger(i)&&i>=0&&i<6;
+const lower=(a,b)=>a===null?b:b===null?a:Math.min(a,b);
+function read(storage,key){try{return storage.getItem(key)}catch{return undefined}}
+function access(){try{return window.localStorage}catch{return null}}
+function legacyBook(raw){
+ const v={best:slots(),full:slots(),muted:false,slot:0};
+ let o;
+ try{o=JSON.parse(raw)}catch{return v}
+ if(!o)return v;
+ v.muted=o.muted===true;if(slotOK(o.slot))v.slot=o.slot;
+ for(let i=0;i<6;i++){
+   const b=Array.isArray(o.best)?o.best[i]:null,f=o.full?.[i];
+   if(!valid(b))continue;
+   v.best[i]=b;if(valid(f)&&f>=b)v.full[i]=f;
+ }
+ return v;
+}
+function scan(storage){
+ if(!storage)return null;
+ const disk={b:slots(),f:slots(),entries:[]};
+ let keys;
+ try{keys=Object.keys(storage)}catch{return null}
+ for(const key of keys){
+   if(!key.startsWith(record)||key.length>record.length+32)continue;
+   const [id,kind,sec,extra]=key.slice(record.length).split(':'),slot=Number(id),time=Number(sec);
+   if(extra!==undefined||!slotOK(slot)||String(slot)!==id||(kind!=='b'&&kind!=='f')||!valid(time)||String(time)!==sec||read(storage,key)!=='1')continue;
+   disk[kind][slot]=lower(disk[kind][slot],time);disk.entries.push({key,slot,kind,time});
+ }
+ return disk;
+}
+function push(storage,disk,slot,kind,time){
+ const old=disk[kind][slot];
+ if(old===null||time<old){
+   const key=record+slot+':'+kind+':'+time;
+   try{storage.setItem(key,'1')}catch{return false}
+   disk[kind][slot]=time;
+ }
+ // Immutable score keys may share a time but never overwrite a different time or result type.
+ // Only remove worse entries after a better durable key exists. A racing cleanup can
+ // remove that witness only when an even better durable key exists, so the minimum survives.
+ const floor=disk[kind][slot];
+ for(const v of disk.entries){
+   if(v.slot===slot&&v.kind===kind&&v.time>floor)try{storage.removeItem(v.key)}catch{}
+ }
+ return true;
+}
+function create(){
+ const book={best:slots(),full:slots(),muted:false,slot:0};
+ const pending={b:slots(),f:slots()};
+ let legacyRaw,old=legacyBook(null),localMute=false;
+ function merge(slot,kind,time){
+   if(time===null)return;
+   book.best[slot]=lower(book.best[slot],time);
+   if(kind==='f')book.full[slot]=lower(book.full[slot],time);
+ }
+ function queue(slot,kind,time){
+   merge(slot,kind,time);pending[kind][slot]=lower(pending[kind][slot],time);
+ }
+ function importOld(data){
+   for(let slot=0;slot<6;slot++){
+     if(data.full[slot]!==null)queue(slot,'f',data.full[slot]);
+     if(data.best[slot]!==data.full[slot])queue(slot,'b',data.best[slot]);
+   }
+ }
+ function flush(storage,disk){
+   if(!disk)return;
+   for(let slot=0;slot<6;slot++){
+     for(const kind of ['f','b']){
+       const time=pending[kind][slot];
+       if(time===null)continue;
+       if((kind==='b'&&disk.f[slot]!==null&&disk.f[slot]<=time)||push(storage,disk,slot,kind,time)){
+         pending[kind][slot]=null;
+       }
+     }
+   }
+ }
+ function refresh(event){
+   const best=[...book.best],full=[...book.full],muted=book.muted;
+   const storage=access();
+   if(storage){
+     const now=read(storage,legacy);
+     if(now!==undefined&&now!==legacyRaw){legacyRaw=now;old=legacyBook(now);importOld(old)}
+     // A still-open old tab can replace the legacy object before a newer tab
+     // reads it. Storage events carry the actual values from both old writes.
+     if(event?.key===legacy&&event.newValue!==null){
+       importOld(legacyBook(event.oldValue));importOld(legacyBook(event.newValue));
+     }
+     const disk=scan(storage);
+     if(disk)for(let slot=0;slot<6;slot++){merge(slot,'b',disk.b[slot]);merge(slot,'f',disk.f[slot])}
+     flush(storage,disk);
+     const m=read(storage,mute),l=read(storage,last);
+     if(!localMute&&m!==undefined)book.muted=m==='1'||(m!=='0'&&old.muted);
+     if(l!==undefined)book.slot=l!==null&&/^[0-5]$/.test(l)?Number(l):old.slot;
+   }
+   return {scores:best.some((n,i)=>n!==book.best[i]||full[i]!==book.full[i]),sound:muted!==book.muted};
+ }
+ function win(slot,time,full){
+   const dynamic=refresh(),previous=(full?book.full:book.best)[slot];
+   if(!slotOK(slot)||!valid(time))return {...dynamic,previous,saved:false};
+   queue(slot,full?'f':'b',time);
+   const storage=access(),disk=scan(storage);
+   flush(storage,disk);
+   const durableBest=disk&&lower(disk.b[slot],disk.f[slot]);
+   const saved=durableBest!==null&&durableBest<=book.best[slot]&&(!full||disk.f[slot]!==null&&disk.f[slot]<=book.full[slot]);
+   return {...dynamic,scores:true,previous,saved};
+ }
+ function select(slot){
+   book.slot=slot;
+   try{access()?.setItem(last,String(slot))}catch{}
+ }
+ function silenced(value){
+   book.muted=value;
+   try{
+     const storage=access();
+     if(!storage){localMute=true;return}
+     storage.setItem(mute,value?'1':'0');localMute=false;
+   }catch{localMute=true}
+ }
+ refresh();
+ return {book,refresh,win,select,silenced};
+}
+function listens(e){
+ if(e.key!==legacy&&e.key!==mute&&e.key!==last&&!e.key?.startsWith(record))return false;
+ return e.storageArea!==null&&e.storageArea===access();
+}
+globalThis.TideSave={create,listens};
+})();
+
+// Game entry: storage and its caller share one deployment asset.
+(() => {
 const {W,H,TAU,levels,shells,make,clock,step,nearby,clamp}=TideCore;
 const $=id=>document.getElementById(id),set=(id,t)=>{if($(id).textContent!==t)$(id).textContent=t};
 const stage=document.querySelector('.stage'),canvas=$('pool'),g=canvas.getContext('2d',{alpha:false});
@@ -11,35 +143,21 @@ const icons={
  book:'M4 8c0-2 2-4 4-4 3 0 4 2 4 2s1-2 4-2c2 0 4 2 4 4v12q-4-3-8 0-4-3-8 0zM12 6v14M6.8 9l2 .4M15 10l2-.5'
 };
 const icon=k=>'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+icons[k]+'"/></svg>';
-const key='shell-tide-v4',empty=()=>({muted:false,slot:0,best:Array(6).fill(null),full:Array(6).fill(null)});
-function load(){
- const d=empty();
- try{
-   const v=JSON.parse(localStorage.getItem(key));
-   if(!v)return d;
-   d.muted=v.muted===true;
-   for(let j=0;j<6;j++){
-     if(!Array.isArray(v.best)||!Number.isFinite(v.best[j])||v.best[j]<=0||v.best[j]>40)continue;
-     d.best[j]=v.best[j];
-     const u=v.full?.[j];if(Number.isFinite(u)&&u>=d.best[j]&&u<=40)d.full[j]=u;
-   }
-   if(Number.isInteger(v.slot)&&v.slot>=0&&v.slot<6)d.slot=v.slot;
- }catch{}
- return d;
-}
-const book=load(),unlocked=n=>n>=0&&n<6&&(n>=3?!!book.best[n-3]:n===0||!!book.best[n-1]);
-if(!unlocked(book.slot))book.slot=0;
-let saved=true;
-function save(){
- try{localStorage.setItem(key,JSON.stringify(book));saved=true;}catch{saved=false;}
-}
+const progress=TideSave.create(),book=progress.book;
+const unlocked=n=>n>=0&&n<6&&(n>=3?!!book.best[n-3]:n===0||!!book.best[n-1]);
+let activeSlot=unlocked(book.slot)?book.slot:0;
 const zero={x:0,y:0,force:0};
-let s=make(book.slot%3,book.slot>=3),f,world,fx=[],phase=0,pointer=null,input=zero,keys=new Set(),mode='',last=performance.now(),acc=0;
+let s=make(activeSlot%3,activeSlot>=3),f,world,fx=[],phase=0,pointer=null,input=zero,keys=new Set(),mode='',last=performance.now(),acc=0;
 let cue='',cueEnd=0,dirty=true,lastHud=-1,previousShell='',finished=false;
 function sound(){
- TideAudio.mute(book.muted);$('sound').innerHTML=icon(book.muted?'off':'on');$('sound').setAttribute('aria-label',book.muted?'打开声音':'关闭声音');
+ TideAudio.mute(book.muted);if(document.hidden||mode==='atlas')TideAudio.pause(true);$('sound').innerHTML=icon(book.muted?'off':'on');$('sound').setAttribute('aria-label',book.muted?'打开声音':'关闭声音');
 }
 $('book').innerHTML=icon('book');sound();
+function reflect(delta){
+ if(delta.sound)sound();
+ if(delta.scores&&mode==='atlas')atlasRows();
+}
+window.addEventListener('storage',e=>{if(TideSave.listens(e))reflect(progress.refresh(e))});
 function reset(cancel=false){
  if(pointer){
     const id=pointer.id;pointer=null;
@@ -92,7 +210,7 @@ canvas.addEventListener('keydown',e=>{
 canvas.addEventListener('keyup',e=>{if(keys.delete(e.key))keyboard()});
 canvas.addEventListener('blur',()=>reset(true));
 document.addEventListener('visibilitychange',()=>{
- reset(true);TideAudio.pause(document.hidden||mode==='atlas');last=performance.now();acc=0;
+ reset(true);if(!document.hidden)reflect(progress.refresh());TideAudio.pause(document.hidden||mode==='atlas');last=performance.now();acc=0;
 });
 function wearable(){
  if(previousShell===s.k)return;
@@ -169,70 +287,75 @@ function close(){
  TideAudio.pause(document.hidden);canvas.focus({preventScroll:true});
 }
 function switchPool(slot){
+ reflect(progress.refresh());
  if(!unlocked(slot))return;
- book.slot=slot;save();s=make(slot%3,slot>=3);world=TidePaint.background(s.l,f);fx=[];phase=0;dirty=true;finished=false;cue='';cueEnd=0;
+ activeSlot=slot;progress.select(slot);s=make(slot%3,slot>=3);world=TidePaint.background(s.l,f);fx=[];phase=0;dirty=true;finished=false;cue='';cueEnd=0;
  close();hud();render();set('live',title(s.l));
 }
 const stamp=t=>t.toFixed(1)+' 秒';
 function result(){
- const win=s.status==='won',perfect=s.count===3,slot=book.slot;
+ const win=s.status==='won',perfect=s.count===3,slot=activeSlot;
  if(!finished){
    finished=true;
    if(win){
      const score=Math.round(s.time*100)/100;
-     const old=(perfect?book.full:book.best)[slot];
+     const receipt=progress.win(slot,score,perfect),old=receipt.previous;
      s.medal=!old?(perfect?'首枚满珠章':'首次归巢'):score<old?'刷新纪录':'';
-     book.best[slot]=Math.min(book.best[slot]||Infinity,score);
-     if(perfect)book.full[slot]=Math.min(book.full[slot]||Infinity,score);
-     save();
+     s.saved=receipt.saved;reflect(receipt);
    }
  }
  $('venues').replaceChildren();badge(win);
  set('kicker',title(s.l));
  set('result-title',win?(perfect?(book.full.every(Boolean)?'六潮满贯':'满珠归巢'):'双珠归巢'):'退潮了');
- set('result-text',win?(saved?stamp(s.time)+' · '+(s.medal||((perfect?'满珠最佳 ':'最快 ')+stamp((perfect?book.full:book.best)[slot]))):'成绩仅本次有效'):s.count>=2?'带着珍珠再冲一次':'集齐两珠再回巢');
+ set('result-text',win?(s.saved?stamp(s.time)+' · '+(s.medal||((perfect?'满珠最佳 ':'最快 ')+stamp((perfect?book.full:book.best)[slot]))):'成绩仅本次有效'):s.count>=2?'带着珍珠再冲一次':'集齐两珠再回巢');
  $('secondary').hidden=false;
  set('secondary',win?(perfect?'再赛一趟':'挑战满珠'):'潮池图鉴');
  set('primary',win?(slot<2?'下一潮池':'潮池图鉴'):'立刻重试');show('result');
 }
-function atlas(){
- TideAudio.init();TideAudio.event('ui');TideAudio.pause(true);
+function atlasRows(){
  const n=book.full.filter(Boolean).length;
- set('kicker','借壳过潮');set('result-title','潮池图鉴');
  set('result-text',n===6?'六潮满贯':'满珠 '+n+' / 6');
- const list=$('venues');list.replaceChildren();
  levels.forEach((l,i)=>{
-   const row=document.createElement('div');row.className='row';
+   const row=venues.children[i]??document.createElement('div');row.className='row';
    for(let j=0;j<2;j++){
-     const slot=i+3*j,b=document.createElement('button'),name=document.createElement('span'),detail=document.createElement('small');
-     b.type='button';b.className='button venue';b.disabled=!unlocked(slot);b.setAttribute('aria-current',String(slot===book.slot));
-     const label=l.name+(j?'变潮':'');
+     const slot=i+3*j,existing=row.children[j],b=existing??document.createElement('button');
+     if(!existing){
+       b.type='button';b.className='button venue';
+       b.addEventListener('click',()=>switchPool(slot));row.append(b);
+     }
+     b.disabled=!unlocked(slot);b.setAttribute('aria-current',String(slot===activeSlot));
+     const label=l.name+(j?'变潮':''),name=document.createElement('span'),detail=document.createElement('small');
      name.textContent=j?'变潮':l.number+' '+l.name;
      const best=book.best[slot],rich=book.full[slot];
-     if(rich){b.classList.add('perfect');const star=document.createElement('b');star.textContent=' ✦';name.append(star);}
+     b.classList.toggle('perfect',!!rich);
+     if(rich){const star=document.createElement('b');star.textContent=' ✦';name.append(star);}
      detail.textContent=b.disabled?(j?'先过原潮':'未开放'):rich?'满珠 '+stamp(rich):best?'双珠 '+stamp(best):'可挑战';
      b.setAttribute('aria-label',label+' '+detail.textContent+(best&&rich?'，最快 '+stamp(best):''));
-     b.append(name,detail);
+     b.replaceChildren(name,detail);
      if(rich&&best<rich){
        const fast=document.createElement('small');fast.textContent='最快 '+stamp(best);b.append(fast);
      }
-     b.addEventListener('click',()=>switchPool(slot));row.append(b);
    }
-   list.append(row);
+   if(!row.isConnected)venues.append(row);
  });
+ atlasScroll();
+}
+function atlas(){
+ reflect(progress.refresh());TideAudio.init();TideAudio.event('ui');TideAudio.pause(true);
+ set('kicker','借壳过潮');set('result-title','潮池图鉴');atlasRows();
  $('secondary').hidden=s.status!=='play';set('secondary','从头再来');set('primary',finished?'返回':'继续');show('atlas');
 }
 function leaveAtlas(){if(finished){TideAudio.pause(false);result();}else close();}
-$('sound').addEventListener('click',()=>{book.muted=!book.muted;sound();TideAudio.init();save();if(!book.muted)TideAudio.event('ui');});
+$('sound').addEventListener('click',()=>{progress.silenced(!book.muted);sound();TideAudio.init();if(!book.muted)TideAudio.event('ui');});
 $('book').addEventListener('click',atlas);
 $('primary').addEventListener('click',()=>{
  if(mode==='atlas')leaveAtlas();
- else if(s.status==='lost')switchPool(book.slot);
- else if(book.slot<2)switchPool(book.slot+1);
+ else if(s.status==='lost')switchPool(activeSlot);
+ else if(activeSlot<2)switchPool(activeSlot+1);
  else atlas();
 });
-$('secondary').addEventListener('click',()=>{if(mode==='atlas'||s.status==='won')switchPool(book.slot);else atlas();});
-modal.addEventListener('cancel',e=>{e.preventDefault();if(mode==='atlas')leaveAtlas();else if(s.status==='lost')switchPool(book.slot);else atlas();});
+$('secondary').addEventListener('click',()=>{if(mode==='atlas'||s.status==='won')switchPool(activeSlot);else atlas();});
+modal.addEventListener('cancel',e=>{e.preventDefault();if(mode==='atlas')leaveAtlas();else if(s.status==='lost')switchPool(activeSlot);else atlas();});
 function render(){
  let ink;
  if(pointer){
